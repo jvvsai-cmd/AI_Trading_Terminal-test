@@ -16,8 +16,17 @@ class Settings(BaseSettings):
     ai_base_url: str | None = None
     ai_timeout_seconds: float = 8.0
 
-    # Broker provider: "none" or "paper_sim" (live broker remains hard-locked).
+    # Broker provider: "none", "paper_sim", "kotak_neo_readonly", or "motilal_oswal_readonly".
+    # Live execution remains hard-locked.
     broker_provider: str = "paper_sim"
+    # Read-only Kotak Neo market data key (never stored in DB or Git).
+    neo_consumer_key: str | None = None
+    neo_environment: str = "prod"
+    # Read-only Motilal Oswal (MO API / MOFSL) credentials (never stored in DB or Git).
+    mofsl_api_key: str | None = None
+    mofsl_client_code: str | None = None
+    mofsl_access_token: str | None = None
+    mofsl_base_url: str = "https://openapi.motilaloswal.com"
 
     # Paper trading simulation parameters.
     default_paper_capital: float = 300000.0

@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
+from app.ai.regime import classify_market_regime
 from app.config import settings
-from app.market.indicators import compute_snapshot_indicators, round_to_tick
+from app.market.indicators import compute_snapshot_indicators
 from app.market.session import is_nse_market_open
 from app.models import Candle, Instrument, Quote, Strategy
+from app.strategies.engine import compute_stop_and_target, pick_best_strategy
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -69,7 +71,7 @@ def build_market_context(db: Session, symbol: str, timeframe: str = "5m") -> dic
     expiry_utc = _ensure_utc(inst.expiry)
     not_expired = (expiry_utc is None) or (expiry_utc > now)
 
-    return {
+    ctx = {
         "instrument_id": inst.id,
         "exchange": inst.exchange,
         "token": inst.token,
@@ -103,28 +105,36 @@ def build_market_context(db: Session, symbol: str, timeframe: str = "5m") -> dic
         "allowlisted_strategies": allowed_strategies,
         "candles": candles[-20:],
     }
+    ctx["market_regime"] = classify_market_regime(ctx)
+    return ctx
 
 
 def suggest_stop_price(context: dict, action: str) -> float:
     """Deterministic Python stop distance calculation (AI never supplies stop price)."""
-    ltp = float(context["quote"]["ltp"])
-    tick = float(context["tick_size"])
-    seg = context["segment"]
-    atr = context["indicators"].get("atr14")
+    stop, _ = compute_stop_and_target(
+        ltp=float(context["quote"]["ltp"]),
+        action=action,
+        segment=context["segment"],
+        tick_size=float(context["tick_size"]),
+        atr14=context["indicators"].get("atr14"),
+    )
+    return stop
 
-    if seg == "NSE_INDEX_OPTION":
-        # Long-option risk stop: 20% below premium, rounded to tick.
-        stop = ltp * 0.80
-        return max(tick, round_to_tick(stop, tick))
 
-    distance = (float(atr) * 1.5) if atr and atr > 0 else ltp * 0.015
-    if action == "SELL":
-        return round_to_tick(ltp + distance, tick)
-    return max(tick, round_to_tick(ltp - distance, tick))
+def suggest_target_price(context: dict, action: str) -> float:
+    """Deterministic Python target calculation (2R default)."""
+    _, target = compute_stop_and_target(
+        ltp=float(context["quote"]["ltp"]),
+        action=action,
+        segment=context["segment"],
+        tick_size=float(context["tick_size"]),
+        atr14=context["indicators"].get("atr14"),
+    )
+    return target
 
 
 def scan_candidates(db: Session, timeframe: str = "5m") -> list[dict]:
-    """Evaluate all allowlisted active instruments for 5m deterministic candidate setups."""
+    """Evaluate all active instruments via the shared deterministic strategy engine."""
     instruments = (
         db.query(Instrument)
         .filter(Instrument.trading_status == "ACTIVE")
@@ -138,75 +148,47 @@ def scan_candidates(db: Session, timeframe: str = "5m") -> list[dict]:
             continue
         ind = ctx["indicators"]
         ltp = float(ctx["quote"]["ltp"])
-        vwap_val = ind.get("vwap")
-        ema9 = ind.get("ema9")
-        ema21 = ind.get("ema21")
-        rsi14 = ind.get("rsi14")
-        vol_ratio = ind.get("volume_ratio") or 0.0
         sp = ind.get("spread_pct") or 0.0
-
         max_spread = 0.25 if inst.segment == "NSE_CASH" else 1.5
         liquid_ok = sp <= max_spread
-
-        score = 0
-        suggested_action = "NO_TRADE"
-        suggested_strategy = ctx["allowlisted_strategies"][0] if ctx["allowlisted_strategies"] else "NONE"
-        reasons: list[str] = []
+        regime_info = ctx["market_regime"]
 
         if not inst.is_allowlisted:
-            reasons.append("Not allowlisted")
+            score = 0
+            suggested_action = "NO_TRADE"
+            suggested_strategy = ctx["allowlisted_strategies"][0] if ctx["allowlisted_strategies"] else "NONE"
+            stop_p = suggest_stop_price(ctx, "BUY")
+            target_p = suggest_target_price(ctx, "BUY")
+            reasons = ["Not allowlisted"]
         elif not ctx["not_expired"]:
-            reasons.append("Instrument expired")
+            score = 0
+            suggested_action = "NO_TRADE"
+            suggested_strategy = ctx["allowlisted_strategies"][0] if ctx["allowlisted_strategies"] else "NONE"
+            stop_p = suggest_stop_price(ctx, "BUY")
+            target_p = suggest_target_price(ctx, "BUY")
+            reasons = ["Instrument expired"]
         elif not ctx["data_is_fresh"]:
-            reasons.append("Stale market data")
+            score = 0
+            suggested_action = "NO_TRADE"
+            suggested_strategy = ctx["allowlisted_strategies"][0] if ctx["allowlisted_strategies"] else "NONE"
+            stop_p = suggest_stop_price(ctx, "BUY")
+            target_p = suggest_target_price(ctx, "BUY")
+            reasons = ["Stale market data"]
         elif not liquid_ok:
-            reasons.append(f"Wide spread ({sp:.2f}% > {max_spread:.2f}%)")
+            score = 0
+            suggested_action = "NO_TRADE"
+            suggested_strategy = ctx["allowlisted_strategies"][0] if ctx["allowlisted_strategies"] else "NONE"
+            stop_p = suggest_stop_price(ctx, "BUY")
+            target_p = suggest_target_price(ctx, "BUY")
+            reasons = [f"Wide spread ({sp:.2f}% > {max_spread:.2f}%)"]
         else:
-            if inst.segment == "NSE_CASH":
-                if vwap_val and ltp > vwap_val:
-                    score += 30
-                    reasons.append("Above VWAP")
-                elif vwap_val and ltp < vwap_val:
-                    score += 20
-                    reasons.append("Below VWAP")
-                if ema9 and ema21 and ema9 > ema21:
-                    score += 25
-                    reasons.append("EMA9 > EMA21")
-                elif ema9 and ema21 and ema9 < ema21:
-                    score += 20
-                    reasons.append("EMA9 < EMA21")
-                if vol_ratio >= 1.1:
-                    score += 20
-                    reasons.append(f"Vol ratio {vol_ratio:.2f}x")
-                if ltp > ind["orb_high"]:
-                    score += 25
-                    suggested_strategy = "ORB_MOMENTUM"
-                    reasons.append("Above ORB high")
-                elif vwap_val and ltp > vwap_val and ema9 and ema21 and ema9 > ema21:
-                    suggested_strategy = "VWAP_BREAKOUT"
-                elif ema9 and ema21 and ema9 > ema21:
-                    suggested_strategy = "EMA_PULLBACK"
-
-                if vwap_val and ltp > vwap_val and ema9 and ema21 and ema9 > ema21:
-                    suggested_action = "BUY"
-                elif vwap_val and ltp < vwap_val and ema9 and ema21 and ema9 < ema21 and (rsi14 is None or rsi14 < 48):
-                    suggested_action = "SELL"
-            else:
-                # NSE index options: LONG ONLY (BUY CE or BUY PE). Never propose short options.
-                if vwap_val and ltp > vwap_val:
-                    score += 40
-                    reasons.append("Premium > VWAP")
-                if ema9 and ema21 and ema9 > ema21:
-                    score += 35
-                    reasons.append("Option EMA9 > EMA21")
-                if vol_ratio >= 1.1:
-                    score += 25
-                    reasons.append(f"Vol ratio {vol_ratio:.2f}x")
-                suggested_strategy = "LONG_OPTION_MOMENTUM"
-                if vwap_val and ltp > vwap_val and ema9 and ema21 and ema9 > ema21:
-                    suggested_action = "BUY"
-                else:
-                    reasons.append("Long-only filter: waiting for bullish premium momentum")
+            best = pick_best_strategy(ctx)
+            score = best.score
+            suggested_action = best.action
+            suggested_strategy = best.strategy_id
+            stop_p = best.stop_price or suggest_stop_price(ctx, suggested_action if suggested_action in ("BUY", "SELL") else "BUY")
+            target_p = best.target_price or suggest_target_price(ctx, suggested_action if suggested_action in ("BUY", "SELL") else "BUY")
+            reasons = best.reasons
 
         results.append({
             "symbol": inst.symbol,
@@ -221,18 +203,20 @@ def scan_candidates(db: Session, timeframe: str = "5m") -> list[dict]:
             "bid": ctx["quote"]["bid"],
             "ask": ctx["quote"]["ask"],
             "spread_pct": sp,
-            "vwap": vwap_val,
-            "ema9": ema9,
-            "ema21": ema21,
-            "rsi14": rsi14,
+            "vwap": ind.get("vwap"),
+            "ema9": ind.get("ema9"),
+            "ema21": ind.get("ema21"),
+            "rsi14": ind.get("rsi14"),
             "atr14": ind.get("atr14"),
-            "volume_ratio": vol_ratio,
+            "volume_ratio": ind.get("volume_ratio") or 0.0,
+            "regime": regime_info["regime"],
             "data_is_fresh": ctx["data_is_fresh"],
             "liquid_ok": liquid_ok,
             "score": min(100, score),
             "suggested_action": suggested_action,
             "suggested_strategy": suggested_strategy,
-            "suggested_stop_price": suggest_stop_price(ctx, suggested_action if suggested_action in ("BUY", "SELL") else "BUY"),
+            "suggested_stop_price": stop_p,
+            "suggested_target_price": target_p,
             "reasons": reasons,
             "source": ctx["quote"]["source"],
         })

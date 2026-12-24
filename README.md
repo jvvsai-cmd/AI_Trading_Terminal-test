@@ -18,9 +18,9 @@ A FastAPI + SQLAlchemy + Streamlit trading terminal for **NSE cash equities** an
 |---|---|---|---|
 | 1 | Working dashboard | **Done (live-verified)** | Complete (`pytest` 17/17 passed, live API + UI smoke-tested) |
 | 2 | Market data | **Partial (simulated)** | Kotak Neo read-only adapter, instrument master downloader, WebSocket quotes, real 5m candles |
-| 3 | Strategy engine | **Partial (indicators + scanner)** | Standalone `app/strategies/` modules, option contract selector (ATM/ITM, DTE, liquidity) |
-| 4 | AI engine | **Partial (guardrails + mock/HTTP)** | Market regime classifier, live OpenAI JSON-schema testing |
-| 5 | Risk & paper execution | **Partial (core lifecycle)** | Order state machine, auto stop-loss/target/time exits, auto kill-switch on `-0.75%` |
+| 3 | Strategy engine | **Done (paper/sim)** | Shared `app/strategies/engine.py` + `app/market/option_selector.py` live; plug in real feed in M2 |
+| 4 | AI engine | **Done (mock + schema)** | Regime classifier + strict OpenAI JSON schema ready; wire live OpenAI key in `.env` |
+| 5 | Risk & paper execution | **Done (paper lifecycle)** | Order state machine, auto SL/target/EOD exits, auto kill-switch on `-0.75%` verified |
 | 6 | Validation | **Not started** | Backtester, walk-forward OOS report, 4–6 weeks paper/shadow trading |
 | 7 | Compliance & live | **Locked (`BLOCKED_PAPER_ONLY`)** | Written broker approval, SEBI/exchange rules, static IP, security & audit review |
 

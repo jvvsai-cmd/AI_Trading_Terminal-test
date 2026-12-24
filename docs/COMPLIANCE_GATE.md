@@ -16,4 +16,5 @@ This checklist is not legal advice.
 Official starting points:
 - SEBI: https://www.sebi.gov.in/
 - NSE: https://www.nseindia.com/
-- Broker API documentation and compliance team.
+- Kotak Neo Trade API Terms & Conditions: https://www.kotakneo.com/disclaimer/trade-api-tnc/
+- Broker API documentation and compliance team (see [BROKER_REFERENCES.md](BROKER_REFERENCES.md)).

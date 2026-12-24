@@ -108,63 +108,29 @@ Implemented in `app/models.py` using UTC timestamps and unique idempotency keys:
 ## 5. Milestones — Completed vs. Pending
 
 ### Milestone 1 — Working Dashboard (`DONE — Live-Verified`)
-- **Completed:**
-  - FastAPI backend (`app/main.py`) with lifespan seeding and full REST API.
-  - SQLAlchemy 12-table schema (`app/models.py`).
-  - Hard-coded safety config (`LIVE_TRADING_ENABLED = False`) and locked `LiveBrokerAdapter`.
-  - 6-tab Streamlit dashboard (`dashboard/Home.py`) with responsive 2×3 KPI layout and wrapped Compliance Gate checklist.
-  - Full `pytest` suite (`17 passed`) + live API & browser UI smoke test (`0` tracebacks, `0` deprecation banners).
-- **Pending:** None for base scaffold.
+- Full FastAPI backend, 12-table SQLAlchemy schema, safe additive SQLite migrations (`app/db.py`), hard-locked `LIVE_TRADING_ENABLED = False`, 6-tab Streamlit dashboard with responsive 2×3 KPI layout.
 
 ### Milestone 2 — Market Data (`PARTIAL — Simulated Only`)
-- **Completed:**
-  - Provider-neutral `BrokerAdapter` protocol (`app/brokers/base.py`).
-  - `PaperBrokerAdapter` (`SIMULATED_FEED`) with seeded NSE cash equities (7 allowlisted + 1 non-allowlisted `LT` test case) and 4 NIFTY/BANKNIFTY weekly long CE/PE options.
-  - Simulated tick advancement (`POST /market/simulate-tick`) and mark-to-market updates.
-- **Pending:**
-  - Review Kotak Neo Notion docs ([BROKER_REFERENCES.md](BROKER_REFERENCES.md)).
-  - Implement read-only `KotakNeoMarketDataAdapter` (auth/TOTP/MPIN via `.env`, no live order calls).
-  - Live exchange instrument master downloader & versioning job.
-  - Real-time WebSocket quote ingestion → real 5m OHLCV candle builder.
-  - Feed disconnect handling & broker-vs-paper reconciliation view.
+- **Completed:** `BrokerAdapter` protocol, `PaperBrokerAdapter` (`SIMULATED_FEED`), seeded cash/option master, tick advancement & auto-exit hook.
+- **Pending:** Kotak Neo read-only adapter, live exchange instrument master downloader, WebSocket quotes → real 5m OHLCV candles, feed disconnect handling & broker-vs-paper reconciliation view.
 
-### Milestone 3 — Strategy Engine (`PARTIAL — Indicators & Scanner Ready`)
-- **Completed:**
-  - Pure-Python indicators: VWAP, EMA9/21, RSI14, ATR14, ORB high/low, volume ratio, bid-ask spread %, tick rounding.
-  - Versioned allowlisted strategies: `VWAP_BREAKOUT`, `EMA_PULLBACK`, `ORB_MOMENTUM`, `LONG_OPTION_MOMENTUM`.
-  - 5m candidate scorer (`app/market/scanner.py`) with long-only option filtering.
-- **Pending:**
-  - Extract standalone strategy modules (`app/strategies/`) shared by live scanner and backtester.
-  - Build `app/market/option_selector.py` (spot → ATM/1-ITM strike, nearest weekly expiry, liquidity/spread/DTE filters).
+### Milestone 3 — Strategy Engine (`DONE — Paper / Simulated Data`)
+- **Completed:** Pure-Python indicators, standalone shared strategy engine (`app/strategies/engine.py`: `VWAP_BREAKOUT`, `EMA_PULLBACK`, `ORB_MOMENTUM`, `LONG_OPTION_MOMENTUM`), long-only option contract selector (`app/market/option_selector.py`), API routes `/strategies/evaluate/{symbol}` & `/market/options/select`.
+- **Pending:** Connect to live broker feed (Milestone 2) and historical backtest validation (Milestone 6).
 
-### Milestone 4 — AI Engine (`PARTIAL — Guardrails & Adapters Ready`)
-- **Completed:**
-  - `DisabledAIProvider` (`NO_TRADE`), `MockPaperAIProvider`, and `HttpAIProvider` (OpenAI-compatible JSON mode with timeout & safe `NO_TRADE` fallback).
-  - Strict guardrails (`app/ai/guardrails.py`), SHA-256 `input_hash`, prompt versioning (`v1.0-strict-proposal`), immutable `ai_decisions` audit trail.
-- **Pending:**
-  - Add market regime classifier (`app/ai/regime.py`: `TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOLATILITY`, `LOW_LIQUIDITY`).
-  - Wire OpenAI API credentials in local `.env` and test strict JSON-schema structured outputs against real responses (including timeout & malformed-response fallback tests).
+### Milestone 4 — AI Engine (`DONE — Mock + Strict OpenAI Schema Ready`)
+- **Completed:** `MarketRegime` classifier (`app/ai/regime.py`: `TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOLATILITY`, `LOW_LIQUIDITY`), persisted `regime` in `ai_decisions`, strict OpenAI `json_schema` structured outputs (`additionalProperties: False`, forbidding sizing/broker fields) + `NO_TRADE` timeout/error fallback.
+- **Pending:** Wire live OpenAI API key in local `.env` and validate live LLM response quality during shadow trading.
 
-### Milestone 5 — Risk & Paper Execution (`PARTIAL — Core Lifecycle Done`)
-- **Completed:**
-  - Independent Python risk engine with all core limits, lot/tick rounding, directional stop validation, kill switch, and persisted `risk_audits`.
-  - Idempotent paper orders (`client_order_id`), slippage & estimated NSE cash/option brokerage & statutory charges, position tracking, manual square-off (`POST /paper/positions/{id}/close`), closed trades ledger, daily `risk_state` tracking.
-- **Pending:**
-  - Full order state machine (`PENDING → OPEN → PARTIAL → FILLED → CANCELLED → REJECTED`) with transition validation & audit events.
-  - Automated tick-triggered exit monitor (stop-loss hit, optional target hit, intraday auto-square-off cutoff e.g. 15:15 IST).
-  - Automatic kill-switch trigger when daily P&L breaches `-0.75%`.
+### Milestone 5 — Risk & Paper Execution (`DONE — Paper Lifecycle Complete`)
+- **Completed:** `OrderStatus` state machine (`app/execution/state_machine.py`: `PENDING → OPEN → PARTIAL → FILLED → CANCELLED → REJECTED`) with transition audit events, deterministic risk engine, idempotent fills, charges/slippage, automatic stop-loss / 2R target / 15:15 IST EOD exits (`evaluate_open_exits` + `POST /paper/exits/evaluate`), and automatic kill-switch trigger when daily loss breaches `-0.75%`.
+- **Pending:** Live-feed shadow testing & broker reconciliation (Milestone 2/6).
 
 ### Milestone 6 — Validation (`NOT STARTED`)
-- **Pending:**
-  - Historical candle loader (CSV/Parquet/broker history).
-  - Event-driven backtester reusing Milestone 3 strategies and Milestone 5 risk/charges model.
-  - Out-of-sample / walk-forward validation report (expectancy, win rate, drawdown, profit factor, charge drag).
-  - 4–6 weeks of continuous live-feed paper/shadow trading + reliability report.
+- **Pending:** Historical candle loader, event-driven backtester reusing `app/strategies/engine.py` + `app/risk.py` + `estimate_charges`, walk-forward/OOS report, and 4–6 weeks of continuous paper/shadow trading.
 
 ### Milestone 7 — Compliance & Live Deployment (`LOCKED — BLOCKED_PAPER_ONLY`)
-- **Pending:**
-  - Complete all 10 items in [COMPLIANCE_GATE.md](COMPLIANCE_GATE.md), including written Kotak Neo approval, SEBI/exchange classification, algo tagging, static IP/hosting, security & audit-retention review.
-  - Keep `LIVE_TRADING_ENABLED = False` and `LiveBrokerAdapter` locked until sign-off.
+- **Pending:** Complete all 10 items in [COMPLIANCE_GATE.md](COMPLIANCE_GATE.md). Keep `LIVE_TRADING_ENABLED = False` and `LiveBrokerAdapter` locked until sign-off.
 
 ---
 

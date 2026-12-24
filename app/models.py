@@ -93,6 +93,7 @@ class AIDecision(Base):
     model: Mapped[str] = mapped_column(String(64))
     prompt_version: Mapped[str] = mapped_column(String(32), default="v1")
     input_hash: Mapped[str] = mapped_column(String(64), index=True)
+    regime: Mapped[str | None] = mapped_column(String(32), nullable=True)
     symbol: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     strategy_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     action: Mapped[str] = mapped_column(String(16), default="NO_TRADE")
@@ -159,8 +160,9 @@ class PaperOrder(Base):
     reference_price: Mapped[float] = mapped_column(Float)
     fill_price: Mapped[float] = mapped_column(Float)
     stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     charges: Mapped[float] = mapped_column(Float, default=0.0)
-    status: Mapped[str] = mapped_column(String(24), default="SIMULATED")
+    status: Mapped[str] = mapped_column(String(24), default="PENDING")
     is_paper: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
@@ -181,6 +183,7 @@ class Trade(Base):
     gross_pnl: Mapped[float] = mapped_column(Float)
     charges: Mapped[float] = mapped_column(Float)
     net_pnl: Mapped[float] = mapped_column(Float)
+    exit_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class Position(Base):
@@ -197,6 +200,7 @@ class Position(Base):
     average_price: Mapped[float] = mapped_column(Float, default=0.0)
     last_price: Mapped[float] = mapped_column(Float, default=0.0)
     stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     unrealized_pnl: Mapped[float] = mapped_column(Float, default=0.0)
     realized_pnl: Mapped[float] = mapped_column(Float, default=0.0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

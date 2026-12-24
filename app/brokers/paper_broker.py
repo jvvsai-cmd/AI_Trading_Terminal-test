@@ -212,7 +212,9 @@ class PaperBrokerAdapter:
                 pos.updated_at = now
             updated += 1
 
-        # Refresh daily unrealized P&L snapshot
+        # Refresh daily unrealized P&L snapshot, auto-exits, and daily-loss kill switch
+        from app.execution.paper import evaluate_open_exits
+
         open_pos = self.db.query(Position).filter(Position.net_qty != 0).all()
         total_unrealized = round(sum(p.unrealized_pnl for p in open_pos), 2)
         total_exposure = round(sum(p.last_price * abs(p.net_qty) for p in open_pos), 2)
@@ -224,4 +226,11 @@ class PaperBrokerAdapter:
             state.updated_at = now
 
         self.db.commit()
-        return {"updated_instruments": updated, "timestamp": now.isoformat(), "unrealized_pnl": total_unrealized}
+        exit_summary = evaluate_open_exits(self.db, now_utc=now)
+        return {
+            "updated_instruments": updated,
+            "timestamp": now.isoformat(),
+            "unrealized_pnl": total_unrealized,
+            "exits_triggered": exit_summary["exits_triggered"],
+            "kill_switch_auto_triggered": exit_summary["kill_switch_auto_triggered"],
+        }

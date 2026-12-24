@@ -9,8 +9,10 @@ from app.brokers.paper_broker import PaperBrokerAdapter
 from app.compliance import get_compliance_status
 from app.config import LIVE_TRADING_ENABLED, settings
 from app.db import SessionLocal, init_db
-from app.execution.paper import close_paper_position, create_paper_order
-from app.market.scanner import build_market_context, scan_candidates, suggest_stop_price
+from app.execution.paper import close_paper_position, create_paper_order, evaluate_open_exits
+from app.market.option_selector import select_option_contracts
+from app.market.scanner import build_market_context, scan_candidates, suggest_stop_price, suggest_target_price
+from app.strategies.engine import evaluate_all_strategies
 from app.market.seed import seed_database
 from app.market.session import is_nse_market_open
 from app.models import (
@@ -167,6 +169,47 @@ def simulate_tick(db: Session = Depends(get_db)):
     return {"status": "TICK_SIMULATED", "feed_source": "SIMULATED_FEED", **result}
 
 
+@app.get("/market/options/select")
+def option_select(
+    underlying: str = Query(default="NIFTY"),
+    spot_price: float = Query(..., gt=0),
+    direction: str = Query(default="BULLISH"),
+    max_spread_pct: float = Query(default=1.5, gt=0),
+    min_dte_days: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    try:
+        return select_option_contracts(
+            db=db,
+            underlying=underlying,
+            spot_price=spot_price,
+            direction=direction,
+            max_spread_pct=max_spread_pct,
+            min_dte_days=min_dte_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/strategies/evaluate/{symbol}")
+def strategy_evaluate(symbol: str, timeframe: str = Query(default="5m"), db: Session = Depends(get_db)):
+    ctx = build_market_context(db, symbol, timeframe=timeframe)
+    if not ctx:
+        raise HTTPException(status_code=404, detail=f"Instrument {symbol} not found.")
+    results = evaluate_all_strategies(ctx)
+    return {
+        "symbol": ctx["symbol"],
+        "segment": ctx["segment"],
+        "market_regime": ctx["market_regime"],
+        "results": [r.to_dict() for r in results],
+    }
+
+
+@app.post("/paper/exits/evaluate")
+def run_exit_monitor(force_eod_cutoff: bool = Query(default=False), db: Session = Depends(get_db)):
+    return evaluate_open_exits(db, force_eod_cutoff=force_eod_cutoff)
+
+
 @app.post("/ai/evaluate")
 def ai_evaluate(req: AIEvaluateRequest, db: Session = Depends(get_db)):
     ctx = build_market_context(db, req.symbol, timeframe=req.timeframe)
@@ -187,20 +230,24 @@ def ai_evaluate(req: AIEvaluateRequest, db: Session = Depends(get_db)):
     )
 
     suggested_stop = None
+    suggested_target = None
     if accepted and proposal and proposal.action in (SignalAction.BUY, SignalAction.SELL):
         suggested_stop = suggest_stop_price(ctx, proposal.action.value)
+        suggested_target = suggest_target_price(ctx, proposal.action.value)
 
     return {
         "decision_id": decision.id,
         "model": decision.model,
         "prompt_version": decision.prompt_version,
         "input_hash": decision.input_hash,
+        "market_regime": ctx["market_regime"],
         "accepted": accepted,
         "rejection_reason": rejection_reason,
         "proposal": proposal.model_dump(mode="json") if proposal else None,
         "raw_output": raw_output,
         "reference_price": ctx["quote"]["ltp"],
         "python_calculated_stop_price": suggested_stop,
+        "python_calculated_target_price": suggested_target,
         "mode": "PROPOSAL_ONLY_NOT_EXECUTED",
     }
 
@@ -335,6 +382,7 @@ def paper_order(req: RiskRequest, db: Session = Depends(get_db)):
         "reference_price": order.reference_price,
         "fill_price": order.fill_price,
         "stop_price": order.stop_price,
+        "target_price": order.target_price,
         "charges": order.charges,
         "estimated_risk": decision.estimated_risk,
         "live_trading": False,
@@ -404,6 +452,7 @@ def paper_orders(limit: int = Query(default=100, ge=1, le=500), db: Session = De
             "reference_price": x.reference_price,
             "fill_price": x.fill_price,
             "stop_price": x.stop_price,
+            "target_price": x.target_price,
             "charges": x.charges,
             "status": x.status,
             "is_paper": x.is_paper,
@@ -428,6 +477,7 @@ def paper_positions(include_closed: bool = Query(default=False), db: Session = D
             "average_price": r.average_price,
             "last_price": r.last_price,
             "stop_price": r.stop_price,
+            "target_price": r.target_price,
             "unrealized_pnl": r.unrealized_pnl,
             "realized_pnl": r.realized_pnl,
             "updated_at": r.updated_at.isoformat(),
@@ -460,6 +510,7 @@ def paper_trades(limit: int = Query(default=100, ge=1, le=500), db: Session = De
             "gross_pnl": t.gross_pnl,
             "charges": t.charges,
             "net_pnl": t.net_pnl,
+            "exit_reason": t.exit_reason,
         }
         for t in rows
     ]
@@ -500,6 +551,7 @@ def audit_decisions(limit: int = Query(default=50, ge=1, le=200), db: Session = 
                 "model": a.model,
                 "prompt_version": a.prompt_version,
                 "input_hash": a.input_hash,
+                "regime": a.regime,
                 "symbol": a.symbol,
                 "strategy_id": a.strategy_id,
                 "action": a.action,

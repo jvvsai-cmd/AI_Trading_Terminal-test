@@ -144,6 +144,7 @@ def record_ai_decision(
         model=model_name,
         prompt_version=PROMPT_VERSION,
         input_hash=input_hash,
+        regime=(market_context.get("market_regime") or {}).get("regime"),
         symbol=market_context.get("symbol"),
         strategy_id=proposal.strategy if proposal else raw_output.get("strategy"),
         action=action,

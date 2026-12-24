@@ -110,10 +110,12 @@ with tabs[0]:
             "RSI14": c["rsi14"],
             "VolRatio": c["volume_ratio"],
             "Spread%": c["spread_pct"],
+            "Regime": c.get("regime", "—"),
             "Score": c["score"],
             "Setup": c["suggested_action"],
             "Strategy": c["suggested_strategy"],
             "PyStop": c["suggested_stop_price"],
+            "PyTarget": c.get("suggested_target_price"),
             "Fresh": c["data_is_fresh"],
         }
         for c in filtered
@@ -135,9 +137,33 @@ with tabs[0]:
             m1.metric("LTP", f"₹{ctx['quote']['ltp']:.2f}")
             m2.metric("VWAP", f"₹{ind['vwap']:.2f}" if ind["vwap"] else "—")
             m3.metric("Lot Size", ctx["lot_size"])
-            m4, m5 = st.columns(2)
+            m4, m5, m6 = st.columns(3)
             m4.metric("RSI(14)", f"{ind['rsi14']:.1f}" if ind["rsi14"] is not None else "—")
             m5.metric("ATR(14)", f"{ind['atr14']:.2f}" if ind["atr14"] is not None else "—")
+            m6.metric("Regime", (ctx.get("market_regime") or {}).get("regime", "—"))
+
+    with st.expander("Long-Only Index Option Contract Selector"):
+        oc1, oc2, oc3 = st.columns(3)
+        sel_under = oc1.selectbox("Underlying", ["NIFTY", "BANKNIFTY"], key="opt_under")
+        default_spot = 24520.0 if sel_under == "NIFTY" else 52050.0
+        sel_spot = oc2.number_input("Spot Price", value=default_spot, step=50.0, key="opt_spot")
+        sel_dir = oc3.selectbox("Direction", ["BULLISH", "BEARISH"], key="opt_dir")
+        if st.button("Select Ranked Long Option Contracts"):
+            try:
+                opt_res = api_get(
+                    api,
+                    "/market/options/select",
+                    params={"underlying": sel_under, "spot_price": sel_spot, "direction": sel_dir},
+                )
+                st.caption(f"Mode: `{opt_res['options_mode']}` | Option type: `{opt_res['option_type']}` (long-only)")
+                if opt_res["selected"]:
+                    st.dataframe(opt_res["selected"], use_container_width=True, hide_index=True)
+                else:
+                    st.info("No contracts passed liquidity/DTE filters.")
+                if opt_res["rejected"]:
+                    st.write("Filtered out:", opt_res["rejected"])
+            except Exception as e:
+                st.error(str(e))
 
     with st.expander("Instrument Master & Allowlisted Strategies"):
         uni = api_get(api, "/market/universe")
@@ -167,9 +193,18 @@ with tabs[1]:
     last_eval = st.session_state.get("last_ai_eval")
     if last_eval:
         if last_eval["accepted"]:
-            st.success(f"Guardrails PASSED | Model: `{last_eval['model']}` | Prompt: `{last_eval['prompt_version']}`")
+            regime_lbl = (last_eval.get("market_regime") or {}).get("regime", "—")
+            st.success(
+                f"Guardrails PASSED | Regime: `{regime_lbl}` | "
+                f"Model: `{last_eval['model']}` | Prompt: `{last_eval['prompt_version']}`"
+            )
         else:
             st.error(f"Guardrails REJECTED: {last_eval['rejection_reason']}")
+        if last_eval.get("python_calculated_stop_price") is not None:
+            st.caption(
+                f"Python Stop: ₹{last_eval['python_calculated_stop_price']} | "
+                f"Python Target (2R): ₹{last_eval.get('python_calculated_target_price')}"
+            )
         st.code(f"Input SHA-256: {last_eval['input_hash']}", language="text")
         st.json(last_eval["proposal"] or last_eval["raw_output"])
 
@@ -215,13 +250,25 @@ with tabs[1]:
 # 3. PAPER ORDERS & POSITIONS
 with tabs[2]:
     st.subheader("Open Paper Positions")
+    ex1, ex2 = st.columns([2, 1])
+    force_eod = ex2.checkbox("Simulate 15:15 IST EOD cutoff", value=False)
+    if ex1.button("Evaluate Auto-Exits (SL / Target / EOD) & Daily Kill-Switch"):
+        try:
+            ex_res = api_post(api, "/paper/exits/evaluate", params={"force_eod_cutoff": force_eod})
+            st.info(
+                f"Exits triggered: {ex_res['exits_triggered']} | "
+                f"Auto kill-switch: {ex_res['kill_switch_auto_triggered']} | "
+                f"Daily P&L: ₹{ex_res['daily_pnl']:,.2f}"
+            )
+        except Exception as e:
+            st.error(str(e))
     positions = api_get(api, "/paper/positions")
     if positions:
         for p in positions:
-            col_a, col_b, col_c, col_d, col_e = st.columns([2.2, 1.2, 1.4, 1.4, 1.2])
+            col_a, col_b, col_c, col_d, col_e = st.columns([2.2, 1.2, 1.6, 1.4, 1.2])
             col_a.write(f"**{p['symbol']}** ({p['segment']})")
             col_b.write(f"{p['side']} {p['net_qty']}")
-            col_c.write(f"Avg ₹{p['average_price']:.2f} | LTP ₹{p['last_price']:.2f}")
+            col_c.write(f"Avg ₹{p['average_price']:.2f} | SL ₹{p['stop_price']} | TGT ₹{p.get('target_price')}")
             col_d.write(f"uPnL: ₹{p['unrealized_pnl']:,.2f}")
             if col_e.button("Square Off", key=f"close_{p['id']}"):
                 try:
@@ -297,6 +344,7 @@ with tabs[4]:
                     "ID": a["id"],
                     "Time": a["timestamp"],
                     "Symbol": a["symbol"],
+                    "Regime": a.get("regime", "—"),
                     "Action": a["action"],
                     "Accepted": a["accepted"],
                     "Model": a["model"],

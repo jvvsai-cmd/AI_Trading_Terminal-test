@@ -1,7 +1,48 @@
+import json
 from typing import Any, Protocol
 import requests
 from app.ai.guardrails import PROMPT_VERSION, build_no_trade_payload
 from app.config import settings
+
+# OpenAI Structured Outputs strict JSON Schema — strictly forbids sizing or broker fields.
+OPENAI_PROPOSAL_JSON_SCHEMA: dict[str, Any] = {
+    "name": "ai_trading_proposal",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "action",
+            "symbol",
+            "segment",
+            "strategy",
+            "rationale",
+            "invalidation_condition",
+            "source_timestamp",
+            "expiry",
+            "underlying",
+            "strike",
+            "option_type",
+            "timeframe",
+            "confidence",
+        ],
+        "properties": {
+            "action": {"type": "string", "enum": ["BUY", "SELL", "HOLD", "NO_TRADE"]},
+            "symbol": {"type": "string"},
+            "segment": {"type": "string", "enum": ["NSE_CASH", "NSE_INDEX_OPTION"]},
+            "strategy": {"type": "string"},
+            "rationale": {"type": "string"},
+            "invalidation_condition": {"type": "string"},
+            "source_timestamp": {"type": "string"},
+            "expiry": {"type": ["string", "null"]},
+            "underlying": {"type": ["string", "null"]},
+            "strike": {"type": ["number", "null"]},
+            "option_type": {"type": ["string", "null"], "enum": ["CE", "PE", None]},
+            "timeframe": {"type": "string"},
+            "confidence": {"type": ["number", "null"]},
+        },
+    },
+}
 
 
 class AIProvider(Protocol):
@@ -25,21 +66,19 @@ class DisabledAIProvider:
 class MockPaperAIProvider:
     """Deterministic local evaluator for paper/shadow testing without an external LLM key.
 
+    Reuses the standalone strategy engine and respects market regime classification.
     Strictly obeys the AI contract: never sets quantity, leverage, stop price, or broker params.
     """
 
     model_name = "paper-deterministic-v1"
 
     def propose_signal_raw(self, market_context: dict[str, Any]) -> dict[str, Any]:
+        from app.strategies.engine import pick_best_strategy
+
         symbol = market_context["symbol"]
         segment = market_context["segment"]
         ind = market_context["indicators"]
-        ltp = float(market_context["quote"]["ltp"])
-        vwap = ind.get("vwap")
-        ema9 = ind.get("ema9")
-        ema21 = ind.get("ema21")
-        rsi14 = ind.get("rsi14")
-        vol_ratio = ind.get("volume_ratio") or 1.0
+        regime = (market_context.get("market_regime") or {}).get("regime", "RANGING")
         allowed = market_context.get("allowlisted_strategies") or []
 
         if not market_context.get("is_allowlisted"):
@@ -50,97 +89,78 @@ class MockPaperAIProvider:
             return build_no_trade_payload(market_context, f"Contract {symbol} is expired.")
         if not allowed:
             return build_no_trade_payload(market_context, f"No allowlisted strategy available for {segment}.")
+        if regime == "LOW_LIQUIDITY":
+            return build_no_trade_payload(
+                market_context, f"Regime={regime}: spread too wide on {symbol}; defaulting to NO_TRADE."
+            )
 
-        action = "NO_TRADE"
-        strategy = allowed[0]
-        rationale = f"No high-conviction 5m setup on {symbol} (LTP={ltp}, VWAP={vwap}, RSI={rsi14})."
-        invalidation = "Wait for price/VWAP alignment with EMA9/21 trend confirmation."
-        confidence = 0.35
+        best = pick_best_strategy(market_context)
+        action = best.action
+        # Enforce long-only safety on index options at proposal time too.
+        if segment == "NSE_INDEX_OPTION" and action == "SELL":
+            action = "NO_TRADE"
 
-        if segment == "NSE_CASH":
-            bullish = bool(vwap and ltp > vwap and ema9 and ema21 and ema9 > ema21)
-            bearish = bool(vwap and ltp < vwap and ema9 and ema21 and ema9 < ema21)
-            if bullish and ltp > ind["orb_high"] and "ORB_MOMENTUM" in allowed:
-                action = "BUY"
-                strategy = "ORB_MOMENTUM"
-                confidence = min(0.85, round(0.58 + (vol_ratio - 1.0) * 0.15, 2))
-                rationale = (
-                    f"5m ORB breakout above {ind['orb_high']} with price {ltp} > VWAP {vwap}, "
-                    f"EMA9 {ema9} > EMA21 {ema21}, vol ratio {vol_ratio}x."
-                )
-                invalidation = f"5m close back below VWAP ({vwap}) or opening range high ({ind['orb_high']})."
-            elif bullish and "VWAP_BREAKOUT" in allowed:
-                action = "BUY"
-                strategy = "VWAP_BREAKOUT"
-                confidence = min(0.80, round(0.55 + (vol_ratio - 1.0) * 0.12, 2))
-                rationale = (
-                    f"Price {ltp} holds above VWAP {vwap} with bullish EMA alignment "
-                    f"(EMA9 {ema9} > EMA21 {ema21}, RSI {rsi14})."
-                )
-                invalidation = f"5m close below VWAP ({vwap}) or EMA21 ({ema21})."
-            elif bearish and (rsi14 is None or rsi14 < 48) and "VWAP_BREAKOUT" in allowed:
-                action = "SELL"
-                strategy = "VWAP_BREAKOUT"
-                confidence = 0.60
-                rationale = (
-                    f"Bearish structure: price {ltp} < VWAP {vwap}, EMA9 {ema9} < EMA21 {ema21}, "
-                    f"RSI {rsi14}."
-                )
-                invalidation = f"5m close above VWAP ({vwap})."
+        if action == "NO_TRADE":
+            rationale = (
+                f"[{regime}] No high-conviction 5m setup on {symbol}: "
+                f"{'; '.join(best.reasons) or 'waiting for confirmation'}."
+            )
+            invalidation = "Wait for VWAP/EMA alignment inside a liquid regime."
         else:
-            # NSE index options: LONG ONLY. Never emit SELL.
-            if vwap and ltp > vwap and ema9 and ema21 and ema9 > ema21:
-                action = "BUY"
-                strategy = "LONG_OPTION_MOMENTUM"
-                confidence = 0.64
-                rationale = (
-                    f"Long-only option momentum: {symbol} premium {ltp} > VWAP {vwap}, "
-                    f"EMA9 {ema9} > EMA21 {ema21}, vol ratio {vol_ratio}x."
-                )
-                invalidation = f"Option premium closes below VWAP ({vwap}) on 5m bar."
-            else:
-                rationale = (
-                    f"Long-option filter waiting for premium > VWAP ({vwap}) & EMA9 > EMA21 "
-                    f"on {symbol} (short options prohibited)."
-                )
+            rationale = f"[{regime}] {best.strategy_id} proposal on {symbol}: {'; '.join(best.reasons)}."
+            invalidation = f"5m close invalidating VWAP ({ind.get('vwap')}) or EMA21 ({ind.get('ema21')})."
 
         return {
             "action": action,
             "symbol": symbol,
             "segment": segment,
-            "strategy": strategy,
-            "rationale": rationale,
-            "invalidation_condition": invalidation,
+            "strategy": best.strategy_id if best.strategy_id != "NONE" else allowed[0],
+            "rationale": rationale[:1000],
+            "invalidation_condition": invalidation[:500],
             "source_timestamp": market_context["timestamp"],
             "expiry": market_context.get("expiry"),
             "underlying": market_context.get("underlying"),
             "strike": market_context.get("strike"),
             "option_type": market_context.get("option_type"),
             "timeframe": market_context.get("timeframe", "5m"),
-            "confidence": confidence,
+            "confidence": best.confidence,
         }
 
 
 class HttpAIProvider:
-    """OpenAI-compatible JSON-mode proposal adapter with strict timeout & NO_TRADE fallback."""
+    """OpenAI-compatible structured-output client with strict timeout & NO_TRADE fallback."""
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 8.0):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 8.0, use_strict_schema: bool = True):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model_name = model
         self.timeout = timeout
+        self.use_strict_schema = use_strict_schema
 
-    def propose_signal_raw(self, market_context: dict[str, Any]) -> dict[str, Any]:
-        import json
-
+    def build_request_body(self, market_context: dict[str, Any]) -> dict[str, Any]:
         system_prompt = (
             f"You are a proposal-only trading analyst ({PROMPT_VERSION}). "
-            "Respond ONLY with valid JSON containing keys: action (BUY|SELL|HOLD|NO_TRADE), "
-            "symbol, segment, strategy, rationale, invalidation_condition, source_timestamp, "
-            "expiry, underlying, strike, option_type, timeframe, confidence. "
+            "Respect market_regime and allowlisted_strategies. "
+            "Respond strictly matching the JSON schema. "
             "NEVER output quantity, qty, leverage, stop_distance, stop_price, or broker parameters. "
             "For NSE_INDEX_OPTION, only BUY (long option) or NO_TRADE is allowed."
         )
+        response_format = (
+            {"type": "json_schema", "json_schema": OPENAI_PROPOSAL_JSON_SCHEMA}
+            if self.use_strict_schema
+            else {"type": "json_object"}
+        )
+        return {
+            "model": self.model_name,
+            "temperature": 0.1,
+            "response_format": response_format,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(market_context, default=str)},
+            ],
+        }
+
+    def propose_signal_raw(self, market_context: dict[str, Any]) -> dict[str, Any]:
         try:
             resp = requests.post(
                 f"{self.base_url}/chat/completions",
@@ -148,15 +168,7 @@ class HttpAIProvider:
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": self.model_name,
-                    "temperature": 0.1,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": json.dumps(market_context, default=str)},
-                    ],
-                },
+                json=self.build_request_body(market_context),
                 timeout=self.timeout,
             )
             resp.raise_for_status()
